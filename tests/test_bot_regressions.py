@@ -1,6 +1,7 @@
 import asyncio
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 
 from bot import YouTubeSaverBot as bot_app
@@ -63,6 +64,47 @@ class MiniAppPayloadTests(unittest.TestCase):
         self.assertTrue(bot_app._is_https_url("https://mini.example/app"))
         self.assertFalse(bot_app._is_https_url("http://mini.example/app"))
         self.assertFalse(bot_app._is_https_url("https:///missing-host"))
+
+
+class MiniAppHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_valid_request_reaches_download_flow_and_reports_success(self):
+        status = object()
+        message = SimpleNamespace(
+            web_app_data=SimpleNamespace(
+                data='{"url":"https://youtu.be/video-id","quality":"720"}'
+            ),
+            from_user=SimpleNamespace(id=123),
+            answer=AsyncMock(return_value=status),
+        )
+        state = SimpleNamespace(clear=AsyncMock())
+
+        with (
+            patch.object(bot_app, "_send_one", new_callable=AsyncMock, return_value=True) as send_one,
+            patch.object(bot_app, "_edit", new_callable=AsyncMock) as edit,
+        ):
+            await bot_app.mini_app_request(message, state)
+
+        state.clear.assert_awaited_once_with()
+        send_one.assert_awaited_once_with(
+            message, status, 123, "https://youtu.be/video-id", "720"
+        )
+        edit.assert_awaited_once_with(status, "✅ Tayyor! Fayl shu chatga yuborildi.")
+
+    async def test_invalid_request_is_rejected_without_download(self):
+        message = SimpleNamespace(
+            web_app_data=SimpleNamespace(data='{"url":"https://example.com","quality":"720"}'),
+            answer=AsyncMock(),
+        )
+        state = SimpleNamespace(clear=AsyncMock())
+
+        with patch.object(bot_app, "_send_one", new_callable=AsyncMock) as send_one:
+            await bot_app.mini_app_request(message, state)
+
+        state.clear.assert_awaited_once_with()
+        message.answer.assert_awaited_once_with(
+            "❌ So‘rov noto‘g‘ri. Mini App’ni qayta ochib, qayta urinib ko‘ring."
+        )
+        send_one.assert_not_awaited()
 
 
 class SizeLimitedFormatTests(unittest.TestCase):
