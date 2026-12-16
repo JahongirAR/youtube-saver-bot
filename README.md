@@ -17,7 +17,7 @@ Bot ishga tushganda kerakli jadvallarni yaratadi va fayllarni `downloads` papkas
 
 ## Mini App
 
-`webapp\index.html` — Telegram ichida ochiladigan video/audio yuklash interfeysi. Uni HTTPS bilan ommaga ochiq statik hostingga joylashtiring, `.env` faylida `MINI_APP_URL` ni sahifaning HTTPS manziliga sozlang, botni qayta ishga tushiring va chatda `/start` yuboring. `MINI_APP_URL` bo'sh bo'lsa, bot menyusida Mini App tugmasi ko'rinmaydi. Playlist yuklash botning odatiy menyusida qoladi.
+`webapp\index.html`, `webapp\style.css` va `webapp\app.js` — Telegram Mini App interfeysi, uslublari va interaktiv logikasi. `webapp` ichidagi uchala faylni birga HTTPS bilan ommaga ochiq statik hostingga joylashtiring, `.env` faylida `MINI_APP_URL` ni `index.html` sahifasining HTTPS manziliga sozlang, botni qayta ishga tushiring va chatda `/start` yuboring. `MINI_APP_URL` bo'sh bo'lsa, bot menyusida Mini App tugmasi ko'rinmaydi. Playlist yuklash botning odatiy menyusida qoladi.
 
 ## Testlar
 
@@ -31,6 +31,8 @@ python -m unittest discover -s tests
 
 - `bot\YouTubeSaverBot.py` — Telegram bot dasturi.
 - `bot\db.py` — PostgreSQL va kunlik yuklash limiti.
-- `webapp\index.html` — Telegram Mini App interfeysi.
+- `webapp\index.html` — Telegram Mini App sahifasi.
+- `webapp\style.css` — Mini App dizayni va moslashuvchan uslublar.
+- `webapp\app.js` — havola/form tekshiruvi, clipboard boshqaruvi va botga so'rov yuborish.
 - `tests\` — regressiya testlari.
 - `downloads\` — yuklangan media fayllar.
