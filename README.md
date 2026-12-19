@@ -5,15 +5,22 @@ YouTube video, playlist va MP3 audio yuklab beruvchi Telegram bot.
 ## O'rnatish
 
 1. `pip install -r requirements.txt` orqali kerakli kutubxonalarni o'rnating.
-2. `ytbot` nomli PostgreSQL bazasini yarating yoki boshqa `DATABASE_URL` belgilang.
-3. `.env.example` faylidan `.env` nusxa olib, `BOT_TOKEN` qiymatini kiriting.
-4. Botni loyiha ildiz papkasidan ishga tushiring:
+2. Windows PowerShell’da loyiha ildizidan `.env` faylini oching. Fayl hali bo'lmasa, avval namunadan nusxa oling:
+
+   ```powershell
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   notepad .env
+   ```
+
+   `BOT_TOKEN=` qatoriga BotFather’dan olingan faol tokenni kiriting va saqlang. Bot uchun boshqa majburiy sozlama yo'q: ma'lumotlar bazasi avtomatik ravishda `data\youtube_saver.sqlite3` faylida yaratiladi. Mavjud PostgreSQL serveri bo'lsa, uning `DATABASE_URL` qiymatini ixtiyoriy ravishda saqlab ishlatish mumkin. Tokenni kodga yozmang yoki chatga yubormang; `.env` Git’dan chiqarilgan.
+
+3. Botni ishga tushiring:
 
    ```powershell
    python bot\YouTubeSaverBot.py
    ```
 
-Bot ishga tushganda kerakli jadvallarni yaratadi va fayllarni `downloads` papkasiga saqlaydi. PostgreSQL serveri ishlayotgan bo'lishi, `BOT_TOKEN` esa BotFather orqali olingan bo'lishi kerak.
+Bot ishga tushganda ma'lumotlar bazasi jadvalini avtomatik yaratadi va media fayllarni `downloads` papkasiga vaqtincha saqlaydi. `DATABASE_URL` bo'sh bo'lsa, lokal SQLite ishlatiladi; mavjud PostgreSQL manzili ko'rsatilsa, o'sha baza ishlatiladi. Kerakli kutubxonalar o'rnatilgan bo'lsa, ishga tushirish uchun faqat `BOT_TOKEN` kerak. Ixtiyoriy `ADMIN_IDS` qiymatiga admin Telegram ID’larini vergul bilan ajratib yozish mumkin; `MINI_APP_URL` bo'sh qolsa, Mini App tugmasi ko'rsatilmaydi.
 
 ## Mini App
 
@@ -38,9 +45,10 @@ python -m unittest discover -s tests
 ## Loyiha tuzilishi
 
 - `bot\YouTubeSaverBot.py` — Telegram bot dasturi.
-- `bot\db.py` — PostgreSQL va kunlik yuklash limiti.
+- `bot\db.py` — SQLite/PostgreSQL ma'lumotlar bazasi va kunlik yuklash limiti.
 - `webapp\index.html` — Telegram Mini App sahifasi.
 - `webapp\style.css` — Mini App dizayni va moslashuvchan uslublar.
 - `webapp\app.js` — havola/form tekshiruvi, clipboard boshqaruvi va botga so'rov yuborish.
 - `tests\` — regressiya testlari.
 - `downloads\` — yuklangan media fayllar.
+- `data\youtube_saver.sqlite3` — avtomatik yaratiladigan, Git’dan chiqarilgan bot bazasi.

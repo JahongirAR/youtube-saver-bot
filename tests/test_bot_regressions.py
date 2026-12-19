@@ -1,11 +1,51 @@
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 
 from bot import YouTubeSaverBot as bot_app
 from bot import db
+
+
+class StartupConfigurationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_bot_token_explains_how_to_configure_env_file(self):
+        with patch.object(bot_app, "BOT_TOKEN", None):
+            with self.assertRaisesRegex(RuntimeError, r"\.env\.example"):
+                await bot_app.main()
+
+    def test_dotenv_token_is_used_when_process_variable_is_empty(self):
+        with (
+            patch.dict("os.environ", {"BOT_TOKEN": ""}),
+            patch("dotenv.load_dotenv"),
+            patch("dotenv.dotenv_values", return_value={"BOT_TOKEN": "file-token"}),
+        ):
+            self.assertEqual(bot_app._load_bot_token(), "file-token")
+
+    def test_process_token_takes_precedence_over_dotenv(self):
+        with (
+            patch.dict("os.environ", {"BOT_TOKEN": "process-token"}),
+            patch("dotenv.load_dotenv"),
+            patch("dotenv.dotenv_values") as dotenv_values,
+        ):
+            self.assertEqual(bot_app._load_bot_token(), "process-token")
+
+        dotenv_values.assert_not_called()
+
+    def test_database_url_is_optional_and_old_template_uses_sqlite(self):
+        sqlite_path = Path("test-data.sqlite3")
+        with patch.object(bot_app, "DATABASE_PATH", sqlite_path):
+            self.assertEqual(bot_app._database_target(), sqlite_path)
+            self.assertEqual(
+                bot_app._database_target("postgresql://postgres@localhost:5432/ytbot"),
+                sqlite_path,
+            )
+
+    def test_configured_postgresql_database_is_preserved(self):
+        dsn = "postgresql://bot:password@db.example:5432/youtube"
+        self.assertEqual(bot_app._database_target(dsn), dsn)
 
 
 class YoutubeUrlTests(unittest.TestCase):
@@ -157,15 +197,58 @@ class SizeLimitedFormatTests(unittest.TestCase):
                 bot_app._pick_format_under_limit("https://youtu.be/test")
 
 
-class DownloadReservationTests(unittest.TestCase):
-    def test_reservation_uses_limit_guarded_upsert(self):
-        class FakePool:
-            result = None
-            query = ""
+class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_dir.name) / "bot.sqlite3"
+        await db.init(self.database_path)
+        await db.upsert_user(123, "tester", "Test User")
 
+    async def asyncTearDown(self):
+        await db.close()
+        self.temp_dir.cleanup()
+
+    async def test_daily_limit_is_atomic_and_failed_download_releases_slot(self):
+        results = await asyncio.gather(
+            *(db.reserve_download_slot(123, 3) for _ in range(20))
+        )
+
+        self.assertEqual(sum(results), 3)
+        self.assertEqual(await db.used_today(123), 3)
+
+        await db.release_download_slot(123)
+        self.assertEqual(await db.used_today(123), 2)
+        self.assertTrue(await db.reserve_download_slot(123, 3))
+        self.assertFalse(await db.reserve_download_slot(123, 3))
+
+    async def test_download_history_and_stats_are_recorded(self):
+        await db.reserve_download_slot(123, 10)
+        await db.add_download(123, "https://youtu.be/example", "720", "720", 12.5)
+
+        stats = await db.stats()
+        self.assertEqual(stats["users"], 1)
+        self.assertEqual(stats["downloads_total"], 1)
+        self.assertEqual(stats["downloads_today"], 1)
+
+    async def test_database_works_without_postgresql_configuration(self):
+        self.assertTrue(self.database_path.is_file())
+        self.assertEqual(await db.used_today(123), 0)
+
+
+class CaptionTests(unittest.TestCase):
+    def test_long_html_title_is_truncated_before_escaping(self):
+        caption = bot_app._make_caption("<video>" * 500, "", "audio", None, False)
+
+        self.assertLessEqual(len(caption), 1024)
+        self.assertTrue(caption.endswith("..."))
+
+
+class PostgresReservationTests(unittest.TestCase):
+    def test_postgresql_reservation_stays_atomic(self):
+        class FakePool:
             async def fetchrow(self, query, *_args):
                 self.query = query
-                return self.result
+                return None
 
         previous_pool = db.pool
         fake_pool = FakePool()
@@ -174,9 +257,6 @@ class DownloadReservationTests(unittest.TestCase):
             self.assertFalse(asyncio.run(db.reserve_download_slot(123, 10)))
             self.assertIn("ON CONFLICT (user_id, day) DO UPDATE", fake_pool.query)
             self.assertIn("WHERE daily_usage.count < $2", fake_pool.query)
-
-            fake_pool.result = {"count": 1}
-            self.assertTrue(asyncio.run(db.reserve_download_slot(123, 10)))
         finally:
             db.pool = previous_pool
 

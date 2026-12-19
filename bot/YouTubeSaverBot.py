@@ -14,12 +14,6 @@ import static_ffmpeg
 
 static_ffmpeg.add_paths()
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -46,9 +40,22 @@ if __package__:
 else:
     import db
 
+
+def _load_bot_token():
+    try:
+        from dotenv import dotenv_values, load_dotenv
+    except ImportError:
+        return os.getenv("BOT_TOKEN")
+
+    env_path = Path(__file__).resolve().parents[1] / ".env"
+    load_dotenv(dotenv_path=env_path)
+    token = os.getenv("BOT_TOKEN") or dotenv_values(env_path).get("BOT_TOKEN")
+    return token.strip() if isinstance(token, str) and token.strip() else None
+
+
 # ---------- Sozlamalar ----------
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres@localhost:5432/ytbot")
+BOT_TOKEN = _load_bot_token()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()
 
 # Lokal server ishlatilsa True, aks holda standart Telegram API ishlaydi
@@ -56,7 +63,11 @@ USE_LOCAL_API = os.getenv("USE_LOCAL_API", "False").lower() in ("true", "1")
 LOCAL_API_URL = os.getenv("LOCAL_API_URL", "http://localhost:8081")
 
 DAILY_LIMIT = 10
-ADMIN_IDS = {123456789}  # O'zingizning Telegram ID raqamingizni kiriting
+ADMIN_IDS = {
+    int(value.strip())
+    for value in os.getenv("ADMIN_IDS", "").split(",")
+    if value.strip().isdigit()
+}
 
 # Standart Telegram API uchun cheklov 50 MB, lokal serverda esa 2000 MB gacha mumkin
 MAX_MB = 2000 if USE_LOCAL_API else 50
@@ -68,6 +79,20 @@ MAX_PARALLEL_DOWNLOADS = 2
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DOWNLOAD_DIR = PROJECT_ROOT / "downloads"
+DATABASE_PATH = PROJECT_ROOT / "data" / "youtube_saver.sqlite3"
+_LEGACY_DATABASE_URL = "postgresql://postgres@localhost:5432/ytbot"
+
+
+def _database_target(database_url: str | None = None) -> str | Path:
+    value = (database_url or "").strip()
+    if not value or value == _LEGACY_DATABASE_URL:
+        return DATABASE_PATH
+    if value.startswith(("postgresql://", "postgres://")):
+        return value
+    raise ValueError("DATABASE_URL postgresql:// manzili bo'lishi yoki bo'sh qolishi kerak")
+
+
+DATABASE_TARGET = _database_target(DATABASE_URL)
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 DOWNLOAD_SEM = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
@@ -172,6 +197,33 @@ def _parse_range(text: str, total: int):
     if e - s + 1 > PLAYLIST_LIMIT:
         return None, None, f"❌ Bir martada ko'pi bilan {PLAYLIST_LIMIT} ta video. Masalan: {s}-{s + PLAYLIST_LIMIT - 1}"
     return s, e, None
+
+
+def _make_caption(title: str, head: str, quality: str, height: int | None, downgraded: bool) -> str:
+    suffix = ""
+    if quality != "audio" and height:
+        suffix = f"\n📺 {height}p"
+        if downgraded:
+            suffix += f" (hajm {MAX_MB} MB dan oshgani uchun pasaytirildi)"
+        elif quality.isdigit() and height < int(quality):
+            suffix += " (maksimal mavjud sifat)"
+
+    escaped_head = html.escape(head)
+    title = str(title)
+    title_limit = max(0, 1024 - len(escaped_head) - len(suffix))
+    escaped_title = []
+    used = 0
+    for character in title:
+        escaped_character = html.escape(character)
+        if used + len(escaped_character) > title_limit:
+            break
+        escaped_title.append(escaped_character)
+        used += len(escaped_character)
+    if len(escaped_title) < len(title) and title_limit >= 3:
+        while escaped_title and used + 3 > title_limit:
+            used -= len(escaped_title.pop())
+        escaped_title.append("...")
+    return f"{escaped_head}{''.join(escaped_title)}{suffix}"
 
 
 def _make_hooks(loop: asyncio.AbstractEventLoop, cb, head: str, audio: bool):
@@ -387,11 +439,17 @@ async def _send_one(
             ladder = [str(q) for q in QUALITY_LADDER if q <= int(quality)] or [quality]
 
         downgraded = False
+        attempt = 0
         while ladder:
             q = ladder.pop(0)
+            attempt += 1
+            attempt_dir = out_dir / f"attempt-{attempt}"
+            attempt_dir.mkdir()
             hooks = _make_hooks(loop, cb, head, audio=(q == "audio"))
             async with DOWNLOAD_SEM:
-                path, height, title = await asyncio.to_thread(_download, url, q, out_dir, hooks)
+                path, height, title = await asyncio.to_thread(
+                    _download, url, q, attempt_dir, hooks
+                )
             size_mb = path.stat().st_size / 1024 / 1024
 
             if size_mb > MAX_MB:
@@ -415,14 +473,7 @@ async def _send_one(
                 )
                 continue
 
-            caption = f"{head}{html.escape(str(title))}"
-            if q != "audio" and height:
-                caption += f"\n📺 {height}p"
-                if downgraded:
-                    caption += f" (hajm {MAX_MB} MB dan oshgani uchun pasaytirildi)"
-                elif quality.isdigit() and height < int(quality):
-                    caption += " (maksimal mavjud sifat)"
-            caption = caption[:1000]
+            caption = _make_caption(title, head, quality, height, downgraded)
 
             await _edit(status, f"{head}📤 Telegram'ga yuborilmoqda...")
             file = FSInputFile(path)
@@ -432,7 +483,10 @@ async def _send_one(
                 await msg.answer_video(file, caption=caption, supports_streaming=True)
             delivered = True
 
-            await db.add_download(user_id, url, quality, q, size_mb)
+            try:
+                await db.add_download(user_id, url, quality, q, size_mb)
+            except Exception:
+                logging.exception("Yuklash tarixiga yozishda xato")
             return True
         return False
     except Exception as e:
@@ -749,30 +803,36 @@ async def fallback(m: Message):
 async def main():
     logging.basicConfig(level=logging.INFO)
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN muhit o'zgaruvchisi o'rnatilmagan")
+        raise RuntimeError(
+            "BOT_TOKEN topilmadi. Loyiha ildizida .env faylini .env.example nusxasidan yarating "
+            "va BOT_TOKEN qiymatini kiriting."
+        )
     if MINI_APP_URL and not _is_https_url(MINI_APP_URL):
         raise RuntimeError("MINI_APP_URL ommaviy HTTPS manzili bo'lishi kerak")
-    await db.init(DATABASE_URL)
-
+    await db.init(DATABASE_TARGET)
     session = None
-    if USE_LOCAL_API:
-        session = AiohttpSession(
-            api=TelegramAPIServer.from_base(LOCAL_API_URL, is_local=True),
-            timeout=1800,
-        )
-
-    bot = Bot(
-        token=BOT_TOKEN,
-        session=session,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
+    bot = None
     try:
+        if USE_LOCAL_API:
+            session = AiohttpSession(
+                api=TelegramAPIServer.from_base(LOCAL_API_URL, is_local=True),
+                timeout=1800,
+            )
+
+        bot = Bot(
+            token=BOT_TOKEN,
+            session=session,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+        dp = Dispatcher(storage=MemoryStorage())
+        dp.include_router(router)
         await dp.start_polling(bot)
     finally:
         await db.close()
-        await bot.session.close()
+        if bot is not None:
+            await bot.session.close()
+        elif session is not None:
+            await session.close()
 
 
 if __name__ == "__main__":
