@@ -1,9 +1,16 @@
 import asyncio
+import hashlib
+import hmac
+import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlencode
+
+from aiohttp.test_utils import TestClient, TestServer
 
 
 from bot import YouTubeSaverBot as bot_app
@@ -91,6 +98,29 @@ class MiniAppPayloadTests(unittest.TestCase):
             with self.subTest(payload=payload[:40]):
                 self.assertIsNone(bot_app._parse_mini_app_payload(payload))
 
+    def test_validates_telegram_web_app_signature_and_expiry(self):
+        now = 1_800_000_000
+        token = "test-token"
+        values = {
+            "auth_date": str(now),
+            "user": json.dumps({"id": 123}),
+        }
+        check_string = "\n".join(f"{key}={value}" for key, value in sorted(values.items()))
+        secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+        values["hash"] = hmac.new(
+            secret, check_string.encode(), hashlib.sha256
+        ).hexdigest()
+        init_data = urlencode(values)
+
+        with patch.object(bot_app.time, "time", return_value=now):
+            self.assertEqual(bot_app._telegram_web_app_user_id(init_data, token), 123)
+            self.assertIsNone(
+                bot_app._telegram_web_app_user_id(init_data + "x", token)
+            )
+
+        with patch.object(bot_app.time, "time", return_value=now + 86401):
+            self.assertIsNone(bot_app._telegram_web_app_user_id(init_data, token))
+
     def test_mini_app_button_is_added_only_with_configured_url(self):
         with patch.object(bot_app, "MINI_APP_URL", ""):
             without_app = bot_app.main_menu()
@@ -145,6 +175,104 @@ class MiniAppHandlerTests(unittest.IsolatedAsyncioTestCase):
             "❌ So‘rov noto‘g‘ri. Mini App’ni qayta ochib, qayta urinib ko‘ring."
         )
         send_one.assert_not_awaited()
+
+
+class DeviceDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.database_path = Path(self.temp_dir.name) / "bot.sqlite3"
+        await db.init(self.database_path)
+        await db.upsert_user(123, "tester", "Test User")
+        self.token = "device-download-test-token"
+        self.patches = [
+            patch.object(bot_app, "BOT_TOKEN", self.token),
+            patch.object(bot_app, "MINI_APP_URL", "https://mini.example/app"),
+        ]
+        for patcher in self.patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = TestClient(TestServer(bot_app.create_device_download_app()))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await db.close()
+        self.temp_dir.cleanup()
+
+    def _signed_init_data(self):
+        values = {
+            "auth_date": str(int(time.time())),
+            "user": json.dumps({"id": 123}),
+        }
+        check_string = "\n".join(
+            f"{key}={value}" for key, value in sorted(values.items())
+        )
+        secret = hmac.new(
+            b"WebAppData", self.token.encode(), hashlib.sha256
+        ).digest()
+        values["hash"] = hmac.new(
+            secret, check_string.encode(), hashlib.sha256
+        ).hexdigest()
+        return urlencode(values)
+
+    async def test_sends_media_as_download_without_using_telegram_chat(self):
+        def create_media(_url, _quality, out_dir, _hooks):
+            path = out_dir / "sample.mp4"
+            path.write_bytes(b"video file")
+            return path, 720, "Sample video"
+
+        with patch.object(bot_app, "_download", side_effect=create_media):
+            response = await self.client.post(
+                "/download",
+                data={
+                    "url": "https://youtu.be/video-id",
+                    "quality": "720",
+                    "init_data": self._signed_init_data(),
+                },
+                headers={"Origin": "https://mini.example"},
+            )
+
+        self.assertEqual(response.status, 200)
+        self.assertIn("attachment", response.headers["Content-Disposition"])
+        self.assertEqual(await response.read(), b"video file")
+        self.assertEqual(await db.used_today(123), 1)
+
+    async def test_rejects_invalid_init_data_before_downloading(self):
+        with patch.object(bot_app, "_download") as download:
+            response = await self.client.post(
+                "/download",
+                data={
+                    "url": "https://youtu.be/video-id",
+                    "quality": "720",
+                    "init_data": "invalid",
+                },
+                headers={"Origin": "https://mini.example"},
+            )
+
+        self.assertEqual(response.status, 400)
+        download.assert_not_called()
+
+    async def test_audio_download_is_returned_as_mp3_attachment(self):
+        def create_audio(_url, _quality, out_dir, _hooks):
+            path = out_dir / "sample.mp3"
+            path.write_bytes(b"audio file")
+            return path, None, "Sample audio"
+
+        with patch.object(bot_app, "_download", side_effect=create_audio):
+            response = await self.client.post(
+                "/download",
+                data={
+                    "url": "https://youtu.be/video-id",
+                    "quality": "audio",
+                    "init_data": self._signed_init_data(),
+                },
+                headers={"Origin": "https://mini.example"},
+            )
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Content-Type"], "audio/mpeg")
+        self.assertIn("attachment", response.headers["Content-Disposition"])
+        self.assertEqual(await response.read(), b"audio file")
 
 
 class SizeLimitedFormatTests(unittest.TestCase):

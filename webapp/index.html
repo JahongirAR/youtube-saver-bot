@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0c0e18">
+  <meta name="device-download-api" content="">
   <title>YouTube Saver</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="style.css">
@@ -15,7 +16,7 @@
       <div class="brand-copy">
         <p class="eyebrow">VIDEO YUKLASH XIZMATI</p>
         <h1>YouTube Saver</h1>
-        <p class="subtitle">Video yoki audioni bot orqali yuklab oling</p>
+        <p class="subtitle">Video yoki audio uchun format va saqlash usulini tanlang</p>
       </div>
     </header>
 
@@ -45,8 +46,9 @@
 
       <p class="selection-summary" id="selection-summary" aria-live="polite"></p>
 
-      <button id="submit-button" type="submit">Botga yuborish</button>
-      <p class="hint">Bot videoni shu chatga yuboradi. Playlist yuklash uchun bot menyusidan foydalaning.</p>
+      <button id="submit-button" type="submit">Telegram botga yuborish</button>
+      <button class="device-button" id="device-save-button" type="button">Qurilmaga saqlash</button>
+      <p class="hint">Telegram tugmasi faylni chatga yuboradi. Qurilmaga saqlash tanlansa, fayl chatga yuborilmaydi.</p>
       <p class="status" id="status" role="status" aria-live="polite"></p>
     </form>
   </main>
