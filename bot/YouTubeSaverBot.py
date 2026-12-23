@@ -1,15 +1,20 @@
 import asyncio
+import hashlib
+import hmac
 import html
 import json
 import logging
+import mimetypes
 import os
 import re
 import shutil
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
+from aiohttp import web
+from aiohttp.helpers import content_disposition_header
 import static_ffmpeg
 
 static_ffmpeg.add_paths()
@@ -57,6 +62,9 @@ def _load_bot_token():
 BOT_TOKEN = _load_bot_token()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()
+DEVICE_DOWNLOAD_HOST = os.getenv("DEVICE_DOWNLOAD_HOST", "127.0.0.1").strip()
+DEVICE_DOWNLOAD_PORT = int(os.getenv("DEVICE_DOWNLOAD_PORT", "8080"))
+DEVICE_MAX_MB = int(os.getenv("DEVICE_MAX_MB", "2000"))
 
 # Lokal server ishlatilsa True, aks holda standart Telegram API ishlaydi
 USE_LOCAL_API = os.getenv("USE_LOCAL_API", "False").lower() in ("true", "1")
@@ -231,7 +239,8 @@ def _make_hooks(loop: asyncio.AbstractEventLoop, cb, head: str, audio: bool):
     stages = 1 if audio else 2
 
     def send(text: str):
-        asyncio.run_coroutine_threadsafe(cb(text), loop)
+        if cb is not None:
+            asyncio.run_coroutine_threadsafe(cb(text), loop)
 
     def progress_hook(d):
         if d["status"] != "downloading":
@@ -423,6 +432,7 @@ async def _send_one(
     slot_reserved = not is_admin
     delivered = False
     out_dir = DOWNLOAD_DIR / uuid.uuid4().hex
+    response = None
 
     async def cb(text: str):
         await _edit(status, text)
@@ -549,6 +559,170 @@ def _parse_mini_app_payload(raw: str) -> tuple[str, str] | None:
     if not _is_youtube(url) or quality not in allowed_qualities:
         return None
     return url, quality
+
+
+def _telegram_web_app_user_id(init_data: str, bot_token: str) -> int | None:
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+        values = dict(pairs)
+        supplied_hash = values.pop("hash")
+        auth_date = int(values["auth_date"])
+        user = json.loads(values["user"])
+        user_id = user["id"]
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+    if (
+        len(values) != len(pairs) - 1
+        or not isinstance(user_id, int)
+        or isinstance(user_id, bool)
+        or user_id < 1
+    ):
+        return None
+    if auth_date > int(time.time()) + 60 or int(time.time()) - auth_date > 86400:
+        return None
+
+    data_check_string = "\n".join(
+        f"{key}={value}" for key, value in sorted(values.items())
+    )
+    secret_key = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    expected_hash = hmac.new(
+        secret_key, data_check_string.encode(), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(supplied_hash, expected_hash):
+        return None
+    return user_id
+
+
+async def device_download(request: web.Request) -> web.StreamResponse:
+    origin = request.headers.get("Origin")
+    if origin and MINI_APP_URL:
+        app_url = urlsplit(MINI_APP_URL)
+        if origin != f"{app_url.scheme}://{app_url.netloc}":
+            raise web.HTTPForbidden(text="Mini App manzili tasdiqlanmadi.")
+
+    try:
+        form = await request.post()
+    except web.HTTPRequestEntityTooLarge:
+        raise
+    payload = json.dumps({"url": form.get("url"), "quality": form.get("quality")})
+    parsed = _parse_mini_app_payload(payload)
+    user_id = _telegram_web_app_user_id(form.get("init_data", ""), BOT_TOKEN or "")
+    if not parsed or not user_id:
+        raise web.HTTPBadRequest(text="So‘rov yoki Telegram sessiyasi yaroqsiz.")
+
+    url, quality = parsed
+    is_admin = user_id in ADMIN_IDS
+    try:
+        reserved = await db.reserve_download_slot(
+            user_id, None if is_admin else DAILY_LIMIT
+        )
+    except Exception:
+        logging.exception("Qurilmaga yuklash limitini tekshirishda xato")
+        raise web.HTTPInternalServerError(text="Yuklash limiti tekshirilmadi.")
+    if not reserved:
+        raise web.HTTPTooManyRequests(
+            text=f"Kunlik limit ({DAILY_LIMIT} ta fayl) tugadi."
+        )
+
+    slot_reserved = not is_admin
+    delivered = False
+    out_dir = DOWNLOAD_DIR / uuid.uuid4().hex
+    try:
+        out_dir.mkdir(parents=True)
+        if quality == "audio":
+            ladder = ["audio"]
+        elif quality == "50mb":
+            ladder = ["50mb"]
+        elif quality == "max":
+            ladder = ["max"] + [str(q) for q in QUALITY_LADDER]
+        else:
+            ladder = [str(q) for q in QUALITY_LADDER if q <= int(quality)] or [quality]
+
+        attempt = 0
+        while ladder:
+            current_quality = ladder.pop(0)
+            attempt += 1
+            attempt_dir = out_dir / f"attempt-{attempt}"
+            attempt_dir.mkdir()
+            hooks = _make_hooks(
+                asyncio.get_running_loop(), None, "", audio=quality == "audio"
+            )
+            async with DOWNLOAD_SEM:
+                path, height, _title = await asyncio.to_thread(
+                    _download, url, current_quality, attempt_dir, hooks
+                )
+            size_mb = path.stat().st_size / 1024 / 1024
+
+            if size_mb > DEVICE_MAX_MB:
+                if current_quality == "50mb":
+                    ladder = []
+                elif current_quality == "max":
+                    ladder = [
+                        item for item in ladder
+                        if item.isdigit() and (not height or int(item) < height)
+                    ]
+                elif current_quality != "audio" and height:
+                    ladder = [item for item in ladder if int(item) < height]
+                if not ladder:
+                    raise web.HTTPUnprocessableEntity(
+                        text=f"Fayl {DEVICE_MAX_MB} MB limitidan katta.",
+                    )
+                continue
+
+            content_type = (
+                "audio/mpeg"
+                if current_quality == "audio"
+                else mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            )
+            response = web.StreamResponse(
+                headers={
+                    "Content-Type": content_type,
+                    "Content-Disposition": content_disposition_header(
+                        "attachment", filename=path.name
+                    ),
+                    "Content-Length": str(path.stat().st_size),
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                }
+            )
+            await response.prepare(request)
+            with path.open("rb") as media_file:
+                while chunk := media_file.read(64 * 1024):
+                    await response.write(chunk)
+            await response.write_eof()
+            delivered = True
+            try:
+                await db.add_download(
+                    user_id, url, quality, current_quality, size_mb
+                )
+            except Exception:
+                logging.exception("Qurilmaga yuklash tarixiga yozishda xato")
+            return response
+
+        raise web.HTTPBadRequest(text="Tanlangan formatda fayl tayyorlanmadi.")
+    except web.HTTPException:
+        raise
+    except Exception as error:
+        logging.exception("Qurilmaga fayl yuklashda xato")
+        if response is not None and response.prepared:
+            raise
+        raise web.HTTPInternalServerError(
+            text=f"Fayl yuklanmadi: {str(error)[:200]}"
+        ) from error
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        if slot_reserved and not delivered:
+            try:
+                await db.release_download_slot(user_id)
+            except Exception:
+                logging.exception("Qurilmaga yuklash limitini qaytarishda xato")
+
+
+def create_device_download_app() -> web.Application:
+    app = web.Application(client_max_size=8192)
+    app.router.add_post("/download", device_download)
+    return app
 
 
 async def _go_back_to_section(state: FSMContext, section: str):
@@ -812,6 +986,7 @@ async def main():
     await db.init(DATABASE_TARGET)
     session = None
     bot = None
+    download_runner = None
     try:
         if USE_LOCAL_API:
             session = AiohttpSession(
@@ -826,8 +1001,21 @@ async def main():
         )
         dp = Dispatcher(storage=MemoryStorage())
         dp.include_router(router)
+        download_runner = web.AppRunner(create_device_download_app())
+        await download_runner.setup()
+        download_site = web.TCPSite(
+            download_runner, DEVICE_DOWNLOAD_HOST, DEVICE_DOWNLOAD_PORT
+        )
+        await download_site.start()
+        logging.info(
+            "Qurilmaga yuklash serveri %s:%s da ishga tushdi",
+            DEVICE_DOWNLOAD_HOST,
+            DEVICE_DOWNLOAD_PORT,
+        )
         await dp.start_polling(bot)
     finally:
+        if download_runner is not None:
+            await download_runner.cleanup()
         await db.close()
         if bot is not None:
             await bot.session.close()

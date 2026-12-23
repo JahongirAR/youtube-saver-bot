@@ -5,10 +5,14 @@
   const form = document.getElementById("download-form");
   const urlInput = document.getElementById("video-url");
   const submitButton = document.getElementById("submit-button");
+  const deviceSaveButton = document.getElementById("device-save-button");
   const pasteButton = document.getElementById("paste-button");
   const clearButton = document.getElementById("clear-button");
   const status = document.getElementById("status");
   const selectionSummary = document.getElementById("selection-summary");
+  const deviceDownloadApi = document
+    .querySelector('meta[name="device-download-api"]')
+    ?.content.trim();
   const youtubeHosts = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"]);
   const qualityNames = {
     "360": "360p · Tez va ixcham",
@@ -131,9 +135,56 @@
       telegram.sendData(JSON.stringify({ url: parsedUrl.href, quality }));
     } catch {
       submitButton.disabled = false;
-      submitButton.textContent = "Botga yuborish";
+      submitButton.textContent = "Telegram botga yuborish";
       showStatus("So‘rov yuborilmadi. Mini App’ni qayta ochib urinib ko‘ring.", "error");
     }
+  });
+
+  deviceSaveButton.addEventListener("click", () => {
+    submitted = true;
+    const parsedUrl = parseVideoUrl(urlInput.value);
+    if (!parsedUrl) {
+      urlInput.setAttribute("aria-invalid", "true");
+      showStatus("Video havolasini tekshiring. YouTube video, Shorts yoki live havolasini kiriting.", "error");
+      urlInput.focus();
+      return;
+    }
+    if (!telegram?.initData) {
+      showStatus("Qurilmaga saqlash uchun Mini App’ni Telegram ichidan oching.", "error");
+      return;
+    }
+
+    let endpoint;
+    try {
+      const baseUrl = new URL(deviceDownloadApi);
+      if (baseUrl.protocol !== "https:") throw new Error("HTTPS kerak");
+      endpoint = new URL("download", `${baseUrl.href.replace(/\/+$/, "")}/`);
+    } catch {
+      showStatus("Qurilmaga saqlash serveri hali sozlanmagan.", "error");
+      return;
+    }
+
+    const quality = form.querySelector('input[name="quality"]:checked').value;
+    const downloadForm = document.createElement("form");
+    downloadForm.method = "post";
+    downloadForm.action = endpoint.href;
+    downloadForm.target = "_blank";
+    for (const [name, value] of Object.entries({
+      url: parsedUrl.href,
+      quality,
+      init_data: telegram.initData,
+    })) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = name;
+      input.value = value;
+      downloadForm.append(input);
+    }
+    document.body.append(downloadForm);
+    downloadForm.submit();
+    downloadForm.remove();
+    showStatus("Fayl qurilmaga yuklash uchun tayyorlanmoqda.", "success");
+    hapticFeedback();
   });
 
   urlInput.addEventListener("input", updateUrlControls);
